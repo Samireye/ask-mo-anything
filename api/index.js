@@ -298,108 +298,6 @@ async function updateUserSubscription(userId, planType, paymentId) {
     }
 }
 
-// API endpoint to check premium status
-app.get('/api/check-premium', async (req, res) => {
-    const userId = req.headers['x-user-id'];
-    const isTestMode = req.query.test === 'true';
-    
-    if (!userId && !isTestMode) {
-        return res.status(401).json({ error: 'Unauthorized' });
-    }
-    
-    // Use a test user ID if in test mode
-    const effectiveUserId = isTestMode ? 'test-user-123' : userId;
-    
-    try {
-        const userDoc = await getDoc(doc(db, 'users', effectiveUserId));
-        let isPremium = false;
-        let subscriptionDetails = null;
-        
-        if (userDoc.exists()) {
-            const userData = userDoc.data();
-            if (userData.subscription && 
-                userData.subscription.type === 'premium' && 
-                userData.subscription.active) {
-                
-                // Check if subscription is still valid (not expired)
-                const now = new Date();
-                const endDate = new Date(userData.subscription.endDate);
-                
-                if (now <= endDate) {
-                    isPremium = true;
-                    subscriptionDetails = {
-                        plan: userData.subscription.plan,
-                        startDate: userData.subscription.startDate,
-                        endDate: userData.subscription.endDate,
-                        questionLimit: userData.subscription.questionLimit
-                    };
-                } else {
-                    // Subscription expired, update the status
-                    try {
-                        await updateDoc(doc(db, 'users', effectiveUserId), {
-                            'subscription.active': false
-                        });
-                    } catch (updateError) {
-                        console.error('Error updating expired subscription:', updateError);
-                    }
-                }
-            }
-        }
-        
-        res.json({ 
-            isPremium, 
-            subscriptionDetails,
-            userId: effectiveUserId,
-            testMode: isTestMode
-        });
-    } catch (error) {
-        console.error('Error checking premium status:', error);
-        res.status(500).json({ error: 'Internal server error' });
-    }
-});
-
-// API endpoint to verify payment and activate subscription
-app.post('/api/verify-payment', async (req, res) => {
-    try {
-        const { userId, paymentId, planType } = req.body;
-        const isTestMode = req.query.test === 'true';
-        
-        if ((!userId || !paymentId || !planType) && !isTestMode) {
-            return res.status(400).json({ error: 'Missing required parameters' });
-        }
-        
-        // Use default values for test mode
-        const effectiveUserId = isTestMode ? 'test-user-123' : userId;
-        const effectivePaymentId = paymentId || `test-payment-${Date.now()}`;
-        const effectivePlanType = planType || 'monthly';
-        
-        // Validate plan type
-        if (effectivePlanType !== 'monthly' && effectivePlanType !== 'annual') {
-            return res.status(400).json({ error: 'Invalid plan type' });
-        }
-        
-        // In a production environment, you would verify the payment with Stripe here
-        // For now, we'll assume the payment is valid and update the subscription
-        
-        const result = await updateUserSubscription(effectiveUserId, effectivePlanType, effectivePaymentId);
-        
-        if (result.success) {
-            res.json({ 
-                success: true, 
-                message: 'Subscription activated successfully',
-                plan: effectivePlanType,
-                userId: effectiveUserId,
-                testMode: isTestMode
-            });
-        } else {
-            res.status(400).json({ error: result.error || 'Payment verification failed' });
-        }
-    } catch (error) {
-        console.error('Error in payment verification:', error);
-        res.status(500).json({ error: 'Internal server error' });
-    }
-});
-
 // Apply authentication middleware to all routes
 app.use(authenticateUser);
 
@@ -416,8 +314,12 @@ const checkQuestionLimit = async (req, res, next) => {
         return next();
     }
 
-    // If user has their own API key, bypass the limit
+    // If user has their own API key, bypass the limit and bill the request to that key
     if (userApiKey) {
+        if (typeof userApiKey !== 'string' || !userApiKey.startsWith('sk-')) {
+            return res.status(400).json({ error: 'Invalid OpenAI API key format' });
+        }
+        req.openaiApiKey = userApiKey;
         return next();
     }
 
@@ -696,7 +598,7 @@ app.post('/api/chat', validateInput, checkQuestionLimit, async (req, res) => {
             }
         }
         const openai = new OpenAI({
-            apiKey: process.env.OPENAI_API_KEY,
+            apiKey: req.openaiApiKey || process.env.OPENAI_API_KEY,
             maxRetries: 1
         });
 
@@ -964,33 +866,29 @@ Always:
     }
 });
 
-// API endpoint to check premium status
+// API endpoint to check premium status for the signed-in user.
+// Identity comes only from a verified Firebase ID token (X-Auth-Token), never from a client-supplied user ID.
+// Subscriptions are activated by a Stripe webhook, not by an endpoint the client can call.
 app.get('/api/check-premium', async (req, res) => {
-    const userId = req.headers['x-user-id'];
-    const isTestMode = req.query.test === 'true';
-    
-    if (!userId && !isTestMode) {
+    if (!req.userId) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
-    
-    // Use a test user ID if in test mode
-    const effectiveUserId = isTestMode ? 'test-user-123' : userId;
-    
+
     try {
-        const userDoc = await getDoc(doc(db, 'users', effectiveUserId));
+        const userDoc = await getDoc(doc(db, 'users', req.userId));
         let isPremium = false;
         let subscriptionDetails = null;
-        
+
         if (userDoc.exists()) {
             const userData = userDoc.data();
-            if (userData.subscription && 
-                userData.subscription.type === 'premium' && 
+            if (userData.subscription &&
+                userData.subscription.type === 'premium' &&
                 userData.subscription.active) {
-                
+
                 // Check if subscription is still valid (not expired)
                 const now = new Date();
                 const endDate = new Date(userData.subscription.endDate);
-                
+
                 if (now <= endDate) {
                     isPremium = true;
                     subscriptionDetails = {
@@ -999,69 +897,13 @@ app.get('/api/check-premium', async (req, res) => {
                         endDate: userData.subscription.endDate,
                         questionLimit: userData.subscription.questionLimit
                     };
-                } else {
-                    // Subscription expired, update the status
-                    try {
-                        await updateDoc(doc(db, 'users', userId), {
-                            'subscription.active': false
-                        });
-                    } catch (updateError) {
-                        console.error('Error updating expired subscription:', updateError);
-                    }
                 }
             }
         }
-        
-        res.json({ 
-            isPremium, 
-            subscriptionDetails,
-            userId: effectiveUserId,
-            testMode: isTestMode
-        });
+
+        res.json({ isPremium, subscriptionDetails });
     } catch (error) {
         console.error('Error checking premium status:', error);
-        res.status(500).json({ error: 'Internal server error' });
-    }
-});
-
-// API endpoint to verify payment and activate subscription
-app.post('/api/verify-payment', async (req, res) => {
-    try {
-        const { userId, paymentId, planType } = req.body;
-        const isTestMode = req.query.test === 'true';
-        
-        if ((!userId || !paymentId || !planType) && !isTestMode) {
-            return res.status(400).json({ error: 'Missing required parameters' });
-        }
-        
-        // Use default values for test mode
-        const effectiveUserId = isTestMode ? 'test-user-123' : userId;
-        const effectivePaymentId = paymentId || `test-payment-${Date.now()}`;
-        const effectivePlanType = planType || 'monthly';
-        
-        // Validate plan type
-        if (effectivePlanType !== 'monthly' && effectivePlanType !== 'annual') {
-            return res.status(400).json({ error: 'Invalid plan type' });
-        }
-        
-        // In a production environment, you would verify the payment with Stripe here
-        // For now, we'll assume the payment is valid and update the subscription
-        
-        const result = await updateUserSubscription(effectiveUserId, effectivePlanType, effectivePaymentId);
-        
-        if (result.success) {
-            res.json({ 
-                success: true, 
-                message: 'Subscription activated successfully',
-                plan: effectivePlanType,
-                userId: effectiveUserId,
-                testMode: isTestMode
-            });
-        } else {
-            res.status(400).json({ error: result.error || 'Payment verification failed' });
-        }
-    } catch (error) {
-        console.error('Error in payment verification:', error);
         res.status(500).json({ error: 'Internal server error' });
     }
 });

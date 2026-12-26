@@ -2,10 +2,6 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Special test user access - only for development environment
-    match /users/test-user-123 {
-      allow read, write: if true; // Allow unrestricted access to test user document
-    }
     // Users collection - each user can only read/write their own data
     match /users/{userId} {
       allow read: if request.auth != null && request.auth.uid == userId;
